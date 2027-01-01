@@ -1,3 +1,4 @@
+open Modbus
 open Server
 
 module F : Machine.SIMPLE = struct

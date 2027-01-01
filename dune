@@ -1,1 +1,1 @@
-(executable (name test) (libraries unix))
+(executable (name test) (libraries modbus unix))
