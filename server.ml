@@ -1,7 +1,17 @@
 open Registers
 
 module Machine = struct
-  module Dummy = struct
+  module type S = sig
+    (** A machine that responds to Modbus requests.
+        Functions (except {id}) can throw {E} to be reported to the client. *)
+    (* FIXME race conditions for multiple reads/writes and mask_write_register *)
+    type 'a m
+    val read : ('r, _) table -> address -> 'r m
+    val write : (_, 'w) table -> address -> 'w -> unit m
+    val id : unit -> Id.t m
+  end
+
+  module Dummy : S with type 'a m := 'a = struct
     let read : type r w. (r, w) table -> address -> r = fun t _a ->
       match t with
       | Discrete_inputs -> false
@@ -24,7 +34,8 @@ module Machine = struct
     }
   end
 
-  module type SIMPLE_FUNCTIONS = sig
+  module type SIMPLE = sig
+    (** Simple functions (except {id}) can throw {E} to be reported to the client. *)
     val read_discrete_input : address -> bool
     val read_coil : address -> bool
     val write_coil : address -> bool -> unit
@@ -34,7 +45,7 @@ module Machine = struct
     val id : unit -> Id.t
   end
 
-  module Make (F : SIMPLE_FUNCTIONS) : M with type 'a m := 'a = struct
+  module Make (F : SIMPLE) : S with type 'a m := 'a = struct
     let read : type r w. (r, w) table -> address -> r = fun t ->
       match t with
       | Discrete_inputs -> F.read_discrete_input
@@ -63,7 +74,10 @@ type 'exn exn_or_error =
 
 open Protocol
 
-let char_of_code = function
+exception E of [`U] code
+(** {Machine.S} can raise exceptions with user codes. *)
+
+let char_of_code : type a. a code -> char = function
   | Illegal_function -> '\001'
   | Illegal_data_address _ -> '\002'
   | Illegal_data_value -> '\003'
@@ -71,8 +85,8 @@ let char_of_code = function
   | Acknowledge -> '\005'
   | Server_device_busy -> '\006'
   | Memory_parity_error -> '\008'
-  | Gateway_path_unavailable -> '\010'
-  | Gateway_target_device_failed_to_respond -> '\011'
+  | Path_unavailable -> '\010'
+  | Target_device_failed_to_respond -> '\011'
 
 module type S = sig
   type ic
@@ -91,7 +105,7 @@ module type S = sig
   val report_tcp : [`TCP] t -> exn_pdu mbap -> unit m
 end
 
-module Make (IO : IO.S) (M : M with type 'a m := 'a) : S
+module Make (IO : IO.S) (M : Machine.S with type 'a m := 'a) : S
 with type ic := IO.ic and type oc := IO.oc
 and type 'a m := 'a IO.m =
 struct
@@ -147,13 +161,13 @@ struct
           return (Error (`Error Unexpected_trailing_data
                         , ~raw_request:(raw_request ())))
       in
-      let exception E of code in
+      let exception E of w in
       try
         let bit () =
           match word () with
           | 0 -> false
           | 0xff00 -> true
-          | _ -> raise (E Illegal_data_value)
+          | _ -> raise (E (W Illegal_data_value))
         in
         let bits n =
           let rec f (acc, rem) n rl =
@@ -163,13 +177,13 @@ struct
             | _, _ -> f (acc lsr 1, rem - 1) (n - 1) ((acc land 1 = 1) :: rl)
           in
           if n > 0 then f (Char.code (char ()), 8) n []
-          else raise (E Illegal_data_value)
+          else raise (E (W Illegal_data_value))
         in
         let range () =
           let start = I (word ()) in
           let count = word () in
           if count > 0 then {start; count}
-          else raise (E Illegal_data_value)
+          else raise (E (W Illegal_data_value))
         in
         match function_code with
         | '\001' ->
@@ -205,9 +219,9 @@ struct
             let l = Seq.init r.count (fun _ -> word ()) |> List.of_seq in
             ok_if_eot (Write (Holding_registers, r.start, l, ~many:true))
           else
-            raise (E Illegal_data_value)
+            raise (E (W Illegal_data_value))
         | _ ->
-          raise (E Illegal_function)
+          raise (E (W Illegal_function))
       with E code ->
         let e = {transaction_id; unit_id; payload = {function_code; code}} in
         return (Error (`Exception e, ~raw_request:(raw_request ())))
@@ -219,9 +233,19 @@ struct
     Buffer.add_char ob Char.(chr (code fc lor 0x80));
     Buffer.add_char ob (char_of_code code);
     let buf = Buffer.to_bytes ob in
-    Bytes.set_int16_be buf pos_length (Buffer.length ob - pos_length - 2);
+    Bytes.set_int16_be buf pos_length (Buffer.length ob - pos_length - 2 + 1);
+    (* unit_id is covered by the length... FIXME normal responses *)
     let* () = output_bytes oc buf in
     flush oc
+
+  let report_tcp ({ob; _} as t) (exn : exn_pdu mbap) =
+    Buffer.clear ob;
+    Buffer.add_int16_be ob exn.transaction_id;
+    Buffer.add_int16_be ob 0;
+    let pos_length = Buffer.length ob in Buffer.add_int16_be ob 0;
+    Buffer.add_char ob exn.unit_id;
+    match exn.payload.code with
+    | W code -> report_tcp' t pos_length exn.payload.function_code code
 
   let reply_tcp ({ob; oc; _} as t) req =
     Buffer.clear ob;
@@ -229,9 +253,9 @@ struct
     Buffer.add_int16_be ob 0;
     let pos_length = Buffer.length ob in Buffer.add_int16_be ob 0;
     Buffer.add_char ob req.unit_id;
-    let exn = report_tcp' t pos_length req.payload.function_code in
     if req.unit_id <> '\001' && req.unit_id <> '\xff' then
-      exn Gateway_target_device_failed_to_respond
+      (* TODO generalize Machine.S, so we can drop report_tcp' *)
+      report_tcp' t pos_length req.payload.function_code Target_device_failed_to_respond
     else (
       Buffer.add_char ob req.payload.function_code;
       let acc = ref 0 in
@@ -262,61 +286,60 @@ struct
       let write t (I start) =
         List.iteri (fun i x -> M.write t (I (start + i)) x)
       in
-      match req.payload.fn with
-      | Read (t, r) ->
-        let pos_bytes = Buffer.length ob in Buffer.add_char ob '\000';
-        read t r;
-        let buf = Buffer.to_bytes ob in
-        Bytes.set_int8 buf pos_bytes (Buffer.length ob - pos_bytes - 1);
-        Bytes.set_int16_be buf pos_length (Buffer.length ob - pos_length - 2);
-        let* () = output_bytes oc buf in
-        flush oc
-      | Write (t, I start, ~many, l) ->
-        write t (I start) l;
-        Buffer.add_int16_be ob start;
-        let value : type r w. (r, w) table -> w -> int = fun t x ->
-          if many then
-            List.length l
-          else
-            match t with
-            | Discrete_inputs -> absurd x
-            | Coils -> if x then 0xff00 else 0
-            | Input_registers -> absurd x
-            | Holding_registers -> x
-        in
-        Buffer.add_int16_be ob (value t (List.hd l));
-        let buf = Buffer.to_bytes ob in
-        Bytes.set_int16_be buf pos_length (Buffer.length ob - pos_length - 2);
-        let* () = output_bytes oc buf in
-        flush oc
-      | Write_read (start, l, r) ->
-        let t = Holding_registers in
-        write t start l;
-        let pos_bytes = Buffer.length ob in Buffer.add_char ob '\000';
-        read t r;
-        let buf = Buffer.to_bytes ob in
-        Bytes.set_int8 buf pos_bytes (Buffer.length ob - pos_bytes - 1);
-        Bytes.set_int16_be buf pos_length (Buffer.length ob - pos_length - 2);
-        let* () = output_bytes oc buf in
-        flush oc
-      | Mask_write (I addr, ~set, ~keep) ->
-        let t = Holding_registers in
-        let x = M.read t (I addr) in
-        M.write t (I addr) (x land keep lor (set land lnot keep));
-        Buffer.add_int16_be ob addr;
-        Buffer.add_int16_be ob keep;
-        Buffer.add_int16_be ob set;
-        let buf = Buffer.to_bytes ob in
-        Bytes.set_int16_be buf pos_length (Buffer.length ob - pos_length - 2);
-        let* () = output_bytes oc buf in
-        flush oc
+      try
+        match req.payload.fn with
+        | Read (t, r) ->
+          let pos_bytes = Buffer.length ob in Buffer.add_char ob '\000';
+          read t r;
+          let buf = Buffer.to_bytes ob in
+          Bytes.set_int8 buf pos_bytes (Buffer.length ob - pos_bytes - 1);
+          Bytes.set_int16_be buf pos_length (Buffer.length ob - pos_length - 2);
+          let* () = output_bytes oc buf in
+          flush oc
+        | Write (t, I start, ~many, l) ->
+          write t (I start) l;
+          Buffer.add_int16_be ob start;
+          let value : type r w. (r, w) table -> w -> int = fun t x ->
+            if many then
+              List.length l
+            else
+              match t with
+              | Discrete_inputs -> absurd x
+              | Coils -> if x then 0xff00 else 0
+              | Input_registers -> absurd x
+              | Holding_registers -> x
+          in
+          Buffer.add_int16_be ob (value t (List.hd l));
+          let buf = Buffer.to_bytes ob in
+          Bytes.set_int16_be buf pos_length (Buffer.length ob - pos_length - 2);
+          let* () = output_bytes oc buf in
+          flush oc
+        | Write_read (start, l, r) ->
+          let t = Holding_registers in
+          write t start l;
+          let pos_bytes = Buffer.length ob in Buffer.add_char ob '\000';
+          read t r;
+          let buf = Buffer.to_bytes ob in
+          Bytes.set_int8 buf pos_bytes (Buffer.length ob - pos_bytes - 1);
+          Bytes.set_int16_be buf pos_length (Buffer.length ob - pos_length - 2);
+          let* () = output_bytes oc buf in
+          flush oc
+        | Mask_write (I addr, ~set, ~keep) ->
+          let t = Holding_registers in
+          let x = M.read t (I addr) in
+          M.write t (I addr) (x land keep lor (set land lnot keep));
+          Buffer.add_int16_be ob addr;
+          Buffer.add_int16_be ob keep;
+          Buffer.add_int16_be ob set;
+          let buf = Buffer.to_bytes ob in
+          Bytes.set_int16_be buf pos_length (Buffer.length ob - pos_length - 2);
+          let* () = output_bytes oc buf in
+          flush oc
+      with E code ->
+        report_tcp t {
+          transaction_id = req.transaction_id;
+          unit_id = req.unit_id;
+          payload = {code = W code; function_code = req.payload.function_code}
+        }
     )
-
-  let report_tcp ({ob; _} as t) (exn : exn_pdu mbap) =
-    Buffer.clear ob;
-    Buffer.add_int16_be ob exn.transaction_id;
-    Buffer.add_int16_be ob 0;
-    let pos_length = Buffer.length ob in Buffer.add_int16_be ob 0;
-    Buffer.add_char ob exn.unit_id;
-    report_tcp' t pos_length exn.payload.function_code exn.payload.code
 end

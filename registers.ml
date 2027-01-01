@@ -22,14 +22,6 @@ let plc_address : type r w. (r, w) table -> address -> int = fun t (I ofs) ->
   | Input_registers -> 30001 + ofs
   | Holding_registers -> 40001 + ofs
 
-module type M = sig
-  (** FIXME race conditions for multiple reads/writes and mask_write_register *)
-  type 'a m
-  val read : ('r, _) table -> address -> 'r m
-  val write : (_, 'w) table -> address -> 'w -> unit m
-  val id : unit -> Id.t m
-end
-
 type range = {
   start: address;
   count: word;
