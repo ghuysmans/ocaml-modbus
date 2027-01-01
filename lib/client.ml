@@ -1,6 +1,18 @@
 open Registers
 open Protocol
 
+let parse_code = function
+  | '\001' -> Some Illegal_function
+  | '\002' -> Some (Illegal_data_address (I (-1))) (* FIXME *)
+  | '\003' -> Some Illegal_data_value
+  | '\004' -> Some Server_device_failure
+  | '\005' -> Some Acknowledge
+  | '\006' -> Some Server_device_busy
+  | '\008' -> Some Memory_parity_error
+  | '\010' -> Some Path_unavailable
+  | '\011' -> Some Target_device_failed_to_respond
+  | _ -> None
+
 module type C = sig
   type 'a m
   type 'a t

@@ -23,15 +23,15 @@ type 'a mbap = {
 }
 
 type 't code =
-  | Illegal_function : [`U] code (** not implemented, wrong state... *)
-  | Illegal_data_address : address -> [`U] code (** invalid base+length combination *)
-  | Illegal_data_value : [`S] code (** error in a complex command (not application-level) *)
-  | Server_device_failure : [`U] code
-  | Acknowledge : [`S] code (** long processing required, check Poll Program Complete *)
-  | Server_device_busy : [`S] code (** long processing, try again later *)
-  | Memory_parity_error : [`S] code (** extended file area failed a consistency check *)
-  | Path_unavailable : [`G] code (** gateway misconfigured or overloaded *)
-  | Target_device_failed_to_respond : [`G] code (** device not present *)
+  | Illegal_function : [> `U] code (** not implemented, wrong state... *)
+  | Illegal_data_address : address -> [> `U] code (** invalid base+length combination *)
+  | Illegal_data_value : [> `S] code (** error in a complex command (not application-level) *)
+  | Server_device_failure : [> `U] code
+  | Acknowledge : [> `S] code (** long processing required, check Poll Program Complete *)
+  | Server_device_busy : [> `S] code (** long processing, try again later *)
+  | Memory_parity_error : [> `S] code (** extended file area failed a consistency check *)
+  | Path_unavailable : [> `G] code (** gateway misconfigured or overloaded *)
+  | Target_device_failed_to_respond : [> `G] code (** device not present *)
 
 type w = W : _ code -> w (** existential wrapper for {!exn_pdu} *)
 
