@@ -234,7 +234,7 @@ struct
     Buffer.add_char ob (char_of_code code);
     let buf = Buffer.to_bytes ob in
     Bytes.set_int16_be buf pos_length (Buffer.length ob - pos_length - 2 + 1);
-    (* unit_id is covered by the length... FIXME normal responses *)
+    (* unit_id is covered by the length *)
     let* () = output_bytes oc buf in
     flush oc
 
@@ -293,7 +293,7 @@ struct
           read t r;
           let buf = Buffer.to_bytes ob in
           Bytes.set_int8 buf pos_bytes (Buffer.length ob - pos_bytes - 1);
-          Bytes.set_int16_be buf pos_length (Buffer.length ob - pos_length - 2);
+          Bytes.set_int16_be buf pos_length (Buffer.length ob - pos_length - 1);
           let* () = output_bytes oc buf in
           flush oc
         | Write (t, I start, ~many, l) ->
@@ -311,7 +311,7 @@ struct
           in
           Buffer.add_int16_be ob (value t (List.hd l));
           let buf = Buffer.to_bytes ob in
-          Bytes.set_int16_be buf pos_length (Buffer.length ob - pos_length - 2);
+          Bytes.set_int16_be buf pos_length (Buffer.length ob - pos_length - 1);
           let* () = output_bytes oc buf in
           flush oc
         | Write_read (start, l, r) ->
@@ -321,7 +321,7 @@ struct
           read t r;
           let buf = Buffer.to_bytes ob in
           Bytes.set_int8 buf pos_bytes (Buffer.length ob - pos_bytes - 1);
-          Bytes.set_int16_be buf pos_length (Buffer.length ob - pos_length - 2);
+          Bytes.set_int16_be buf pos_length (Buffer.length ob - pos_length - 1);
           let* () = output_bytes oc buf in
           flush oc
         | Mask_write (I addr, ~set, ~keep) ->
@@ -332,7 +332,7 @@ struct
           Buffer.add_int16_be ob keep;
           Buffer.add_int16_be ob set;
           let buf = Buffer.to_bytes ob in
-          Bytes.set_int16_be buf pos_length (Buffer.length ob - pos_length - 2);
+          Bytes.set_int16_be buf pos_length (Buffer.length ob - pos_length - 1);
           let* () = output_bytes oc buf in
           flush oc
       with E code ->
