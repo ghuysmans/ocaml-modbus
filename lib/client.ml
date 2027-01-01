@@ -1,19 +1,16 @@
 open Registers
+open Protocol
 
-module type S = sig
-  (** see 5.1 Public Function Code Definition, p. 11 *)
+module type C = sig
   type 'a m
-
   type 'a t
-  val create : in_channel -> out_channel -> ([< `Serial | `TCP] as 'a) -> 'a t
 
-  type 'a r = ('a, Protocol.w * string) result
-  (** ['a r] is either a response ['a],
-      or an error along with the raw response. *)
+  type 'a r
 
-  (* TODO extract more info in the error case? *)
+  (** {1 Public Functions} *)
+  (** see 5.1 {i Public Function Code Definition}, p. 11 *)
 
-  include Protocol.M with type 'a m := 'a r
+  (** {2 Data Access} *)
 
   val read_discrete_inputs : _ t -> range -> bool list r
   val read_coils : _ t -> range -> bool list r
@@ -26,56 +23,80 @@ module type S = sig
   val read_write_multiple_registers : _ t -> address -> word list -> range -> word list r
   val mask_write_register : _ t -> address -> and_mask:word -> or_mask:word -> unit r
 
-  val read_device_identification : _ t -> Id.t r
-
   val read_fifo_queue : _ t -> address -> word list r
 
   val read_file_record : _ t -> (file * range) list -> string r
   val write_file_record : _ t -> (file * address * word list) -> unit r
 
+  (** {3 Generic I/O} *)
+  include M
+  with type ('a, 'b) f := 'a t -> 'b
+  and type 'a m := 'a m
+
+  (** {2 Diagnostics} *)
+
   val read_exception_status : [`Serial] t -> char r
-  val diagnostic : [`Serial] t -> 'a d -> 'a (* FIXME à la printf, but with r *)
+  val return_query_data : [`Serial] t -> word -> word r
+  val restart_communications_option : [`Serial] t -> clear_log:bool -> unit r
+  val change_ascii_input_delimiter : [`Serial] t -> char -> unit r
+
+  val force_listen_only_mode : [`Serial] t -> unit r
+  (* TODO type state, hidden equality? *)
+
+  val clear_counter_and_diagnostic_register : [`Serial] t -> unit r
+  val return_bus_message_count : [`Serial] t -> word r
+  val return_bus_communication_error_count : [`Serial] t -> word r
+  val return_bus_exception_error_count : [`Serial] t -> word r
+  val return_server_message_count : [`Serial] t -> word r
+  val return_server_no_response_count : [`Serial] t -> word r
+  val return_server_nak_count : [`Serial] t -> word r
+  val return_server_busy_count : [`Serial] t -> word r
+  val return_bus_character_overrun_count : [`Serial] t -> word r
+  val clear_overrun_counter_and_flag : [`Serial] t -> unit r
   val get_com_event_counter : [`Serial] t -> (bool * word) r
-
-  type receive_event = {
-    communication_error: bool;
-    character_overrun: bool;
-    listen_only: bool;
-    broadcast: bool;
-  }
-
-  type exc =
-    | Read
-    | Server_abort
-    | Server_busy
-    | Server_program_NAK
-
-  type send_event = {
-    exc: exc option;
-    write_timeout: bool;
-    listen_only: bool;
-  }
-
-  type event =
-    | Receive of receive_event
-    | Send of send_event
-    | Entered_listen_only
-    | Initiated_communication_restart
-
-  type log = {
-    status: bool;
-    event_count: words;
-    message_count: word;
-    events: event list; (** most recent first *)
-  }
   val get_com_event_log : [`Serial] t -> log r
+  val report_server_id : [`Serial] t -> (string * run:bool) r
 
-  val report_server_id : [`Serial] t -> (string * bool) r
+  val read_device_identification : _ t -> Id.t r (* FIXME wrong *)
 end
 
-module Make (IO : IO.S) : S with type 'a m := 'a IO.m = struct
+module type S = sig
+  type ic
+  type oc
+  type 'a m
+
+  type 'a t
+  val create : ic -> oc -> 'a t
+
+  (* TODO
+  include C
+  with type 'a t := 'a t
+  and type 'a m := 'a m
+  and type 'a r := ('a, w * raw_response:string) result
+
+  module Listen_only : C
+  with type 'a t := 'a t
+  and type 'a m := 'a m
+  and type _ r := unit
+  *)
+end
+
+module Make (IO : IO.S) : S
+with type ic := IO.ic and type oc := IO.oc
+and type 'a m := 'a IO.m = struct
+  open IO
+
   type 'a t = {
-    mode: 'a; (* TODO *)
-    oc: out_channel;
+    ob: Buffer.t;
+    oc: oc;
+    ic: ic;
+    ib: bytes;
+  }
+
+  let create ic oc = {
+    ob = Buffer.create 50;
+    oc;
+    ic;
+    ib = Bytes.make 260 '\000';
   }
 end

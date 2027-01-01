@@ -56,3 +56,35 @@ module type M = sig
 
   val id : ('a, unit -> Id.t m) f
 end
+
+type receive_event = {
+  communication_error: bool;
+  character_overrun: bool;
+  listen_only: bool;
+  broadcast: bool;
+}
+
+type send_event_exc =
+  | Read
+  | Server_abort
+  | Server_busy
+  | Server_program_NAK
+
+type send_event = {
+  exc: send_event_exc option;
+  write_timeout: bool;
+  listen_only: bool;
+}
+
+type event =
+  | Receive of receive_event
+  | Send of send_event
+  | Entered_listen_only
+  | Initiated_communication_restart
+
+type log = {
+  status: bool;
+  event_count: word;
+  message_count: word;
+  events: event list; (** most recent first *)
+}
