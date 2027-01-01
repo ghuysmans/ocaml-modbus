@@ -1,12 +1,13 @@
 open Server
 
 module F : Machine.SIMPLE_FUNCTIONS = struct
-  let read_discrete_input _ = failwith "TODO r discrete"
-  let read_coil _ = failwith "TODO r coil"
+  let mem = Array.make 100 0
+  let read_discrete_input _ = false
+  let read_coil _ = false
   let write_coil _ _ = ()
-  let read_input_register _ = failwith "TODO r input"
-  let read_holding_register (Registers.I address) = address
-  let write_holding_register _ _ = ()
+  let read_input_register _ = 0
+  let read_holding_register (Registers.I addr) = mem.(addr)
+  let write_holding_register (Registers.I addr) x = mem.(addr) <- x
   let id = Machine.Dummy.id
 end
 
@@ -20,12 +21,19 @@ let handle ic oc =
     | Ok req ->
       S.reply_tcp c req;
       Printf.printf "ok\n%!"
-    | Error (_, s) ->
-      Printf.eprintf "? ";
-      for i = 0 to String.length s - 1 do
-        Printf.eprintf " %02x" (Char.code s.[i])
+    | Error (e, ~raw_request) ->
+      begin match e with
+        | `Error (Invalid_protocol p) -> Printf.eprintf "proto=%d? " p
+        | `Error Unexpected_trailing_data -> Printf.eprintf "trailing! "
+        | `Error (Invalid_length len) -> Printf.eprintf "len=%d! " len
+        | `Exception exn ->
+          Printf.eprintf "exn=%d! " (Char.code (char_of_code exn.payload.code));
+          S.report_tcp c exn
+      end;
+      for i = 0 to String.length raw_request - 1 do
+        Printf.eprintf " %02x" (Char.code raw_request.[i])
       done;
-      Printf.eprintf "\n";
+      Printf.eprintf "\n%!";
   done
 
 

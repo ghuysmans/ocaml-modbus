@@ -53,14 +53,26 @@ module Machine = struct
   end
 end
 
-type e =
+type err =
   | Invalid_protocol of word
   | Invalid_length of word
-  | Extra_data
+  | Unexpected_trailing_data
 
-type 'transport p = ('transport Protocol.req, e * string) result
-(** ['transport p] is either a parsed request on ['transport],
-    or an error along with the raw request that triggered it. *)
+type 'exn exn_or_error =
+  [`Exception of 'exn | `Error of err] * raw_request:string
+
+open Protocol
+
+let char_of_code = function
+  | Illegal_function -> '\001'
+  | Illegal_data_address _ -> '\002'
+  | Illegal_data_value -> '\003'
+  | Server_device_failure -> '\004'
+  | Acknowledge -> '\005'
+  | Server_device_busy -> '\006'
+  | Memory_parity_error -> '\008'
+  | Gateway_path_unavailable -> '\010'
+  | Gateway_target_device_failed_to_respond -> '\011'
 
 module type S = sig
   type ic
@@ -70,9 +82,13 @@ module type S = sig
   type 'a t
   val create : ic -> oc -> 'a t
 
-  val parse_tcp : [`TCP] t -> [< `TCP] p m
+  val parse_tcp :
+    [`TCP] t ->
+    ([< `TCP] req_pdu mbap, exn_pdu mbap exn_or_error) result m
 
-  val reply_tcp : [`TCP] t -> [< `TCP] Protocol.req -> unit m
+  val reply_tcp : [`TCP] t -> [< `TCP] req_pdu mbap -> unit m
+
+  val report_tcp : [`TCP] t -> exn_pdu mbap -> unit m
 end
 
 module Make (IO : IO.S) (M : M with type 'a m := 'a) : S
@@ -102,9 +118,11 @@ struct
     let length = Bytes.get_int16_be ib 4 in
     let unit_id = Bytes.get ib 6 in
     if proto <> 0 then
-      return (Error (Invalid_protocol proto, Bytes.sub_string ib 0 7))
+      let raw_request = Bytes.sub_string ib 0 7 in (* FIXME misleading label *)
+      return (Error (`Error (Invalid_protocol proto), ~raw_request))
     else if length = 0 || length > 253 then
-      return (Error (Invalid_length length, Bytes.sub_string ib 0 7))
+      let raw_request = Bytes.sub_string ib 0 7 in (* FIXME *)
+      return (Error (`Error (Invalid_length length), ~raw_request))
     else (
       let* () = really_input ic ib 7 (length - 1) in
       let cur = ref 7 in
@@ -120,109 +138,102 @@ struct
         let lo = Char.code (char ()) in
         hi lsl 8 lor lo
       in
-      let bit () =
-        match word () with
-        | 0 -> false
-        | 0xff00 -> true
-        | _ -> invalid_arg "TODO exception"
-      in
-      let bits n =
-        let rec f (acc, rem) n rl =
-          match rem, n with
-          | _, 0 -> List.rev rl
-          | 0, _ -> f (Char.code (char ()), 8) n rl
-          | _, _ -> f (acc lsr 1, rem - 1) (n - 1) ((acc land 1 = 1) :: rl)
-        in
-        if n > 0 then f (Char.code (char ()), 8) n []
-        else invalid_arg "TODO exception 3"
-      in
-      let range () =
-        let start = I (word ()) in
-        let count = word () in
-        if count > 0 then {start; count}
-        else invalid_arg "TODO exception 3"
-      in
       let function_code = char () in
+      let raw_request () = Bytes.sub_string ib 0 (length + 6) in
       let ok_if_eot fn =
         if !cur = length + 6 then
-          return (Ok {Protocol.transaction_id; unit_id; function_code; fn})
+          return (Ok {transaction_id; unit_id; payload = {function_code; fn}})
         else
-          return (Error (Extra_data, Bytes.sub_string ib 0 (length + 6)))
+          return (Error (`Error Unexpected_trailing_data
+                        , ~raw_request:(raw_request ())))
       in
-      match function_code with
-      | '\001' ->
-        let r = range () in
-        ok_if_eot (Protocol.Read (Coils, r))
-      | '\002' ->
-        let r = range () in
-        ok_if_eot (Protocol.Read (Discrete_inputs, r))
-      | '\003' ->
-        let r = range () in
-        ok_if_eot (Protocol.Read (Holding_registers, r))
-      | '\004' ->
-        let r = range () in
-        ok_if_eot (Protocol.Read (Input_registers, r))
-      | '\005' ->
-        let addr = I (word ()) in
-        let x = bit () in
-        ok_if_eot (Protocol.Write (Coils, addr, [x], ~many:false))
-      | '\006' ->
-        let addr = I (word ()) in
-        let x = word () in
-        ok_if_eot (Protocol.Write (Holding_registers, addr, [x], ~many:false))
-      | '\015' ->
-        let r = range () in
-        let bytes = Char.code (char ()) in
-        ignore bytes; (* TODO check, exception 3 otherwise *)
-        let l = bits r.count in
-        ok_if_eot (Protocol.Write (Coils, r.start, l, ~many:true))
-      | '\016' ->
-        let r = range () in
-        let bytes = Char.code (char ()) in
-        if bytes = 2 * r.count then
-          let l = Seq.init r.count (fun _ -> word ()) |> List.of_seq in
-          ok_if_eot (Protocol.Write (Holding_registers, r.start, l, ~many:true))
-        else
-          invalid_arg "TODO exception 3"
-      | fc ->
-        (* don't check the length, otherwise we'll trigger Extra_data
-           and the client won't receive the Illegal_function exception. *)
-        let fn = Protocol.Illegal fc in
-        (* so that's okay-ish: it won't shift subsequent requests. *)
-        return (Ok {Protocol.transaction_id; unit_id; function_code; fn})
+      let exception E of code in
+      try
+        let bit () =
+          match word () with
+          | 0 -> false
+          | 0xff00 -> true
+          | _ -> raise (E Illegal_data_value)
+        in
+        let bits n =
+          let rec f (acc, rem) n rl =
+            match rem, n with
+            | _, 0 -> List.rev rl
+            | 0, _ -> f (Char.code (char ()), 8) n rl
+            | _, _ -> f (acc lsr 1, rem - 1) (n - 1) ((acc land 1 = 1) :: rl)
+          in
+          if n > 0 then f (Char.code (char ()), 8) n []
+          else raise (E Illegal_data_value)
+        in
+        let range () =
+          let start = I (word ()) in
+          let count = word () in
+          if count > 0 then {start; count}
+          else raise (E Illegal_data_value)
+        in
+        match function_code with
+        | '\001' ->
+          let r = range () in
+          ok_if_eot (Read (Coils, r))
+        | '\002' ->
+          let r = range () in
+          ok_if_eot (Read (Discrete_inputs, r))
+        | '\003' ->
+          let r = range () in
+          ok_if_eot (Read (Holding_registers, r))
+        | '\004' ->
+          let r = range () in
+          ok_if_eot (Read (Input_registers, r))
+        | '\005' ->
+          let addr = I (word ()) in
+          let x = bit () in
+          ok_if_eot (Write (Coils, addr, [x], ~many:false))
+        | '\006' ->
+          let addr = I (word ()) in
+          let x = word () in
+          ok_if_eot (Write (Holding_registers, addr, [x], ~many:false))
+        | '\015' ->
+          let r = range () in
+          let bytes = Char.code (char ()) in
+          ignore bytes; (* TODO check, exception 3 otherwise *)
+          let l = bits r.count in
+          ok_if_eot (Write (Coils, r.start, l, ~many:true))
+        | '\016' ->
+          let r = range () in
+          let bytes = Char.code (char ()) in
+          if bytes = 2 * r.count then
+            let l = Seq.init r.count (fun _ -> word ()) |> List.of_seq in
+            ok_if_eot (Write (Holding_registers, r.start, l, ~many:true))
+          else
+            raise (E Illegal_data_value)
+        | _ ->
+          raise (E Illegal_function)
+      with E code ->
+        let e = {transaction_id; unit_id; payload = {function_code; code}} in
+        return (Error (`Exception e, ~raw_request:(raw_request ())))
     )
 
   (* TODO parse_serial *)
 
-  let char_of_code = function
-    | Protocol.Illegal_function _ -> '\001'
-    | Illegal_data_address _ -> '\002'
-    | Illegal_data_value -> '\003'
-    | Server_device_failure -> '\004'
-    | Acknowledge -> '\005'
-    | Server_device_busy -> '\006'
-    | Memory_parity_error -> '\008'
-    | Gateway_path_unavailable _ -> '\010'
-    | Gateway_target_device_failed_to_respond _ -> '\011'
+  let report_tcp' {ob; oc; _} pos_length fc code =
+    Buffer.add_char ob Char.(chr (code fc lor 0x80));
+    Buffer.add_char ob (char_of_code code);
+    let buf = Buffer.to_bytes ob in
+    Bytes.set_int16_be buf pos_length (Buffer.length ob - pos_length - 2);
+    let* () = output_bytes oc buf in
+    flush oc
 
-  let reply_tcp {ob; oc; _} req =
+  let reply_tcp ({ob; oc; _} as t) req =
     Buffer.clear ob;
-    Buffer.add_int16_be ob req.Protocol.transaction_id;
+    Buffer.add_int16_be ob req.transaction_id;
     Buffer.add_int16_be ob 0;
     let pos_length = Buffer.length ob in Buffer.add_int16_be ob 0;
     Buffer.add_char ob req.unit_id;
-    let exn code =
-      Buffer.add_char ob Char.(chr (code req.function_code lor 0x80));
-      Buffer.add_char ob (char_of_code code);
-      let buf = Buffer.to_bytes ob in
-      Bytes.set_int16_be buf pos_length (Buffer.length ob - pos_length - 2);
-      let* () = output_bytes oc buf in
-      flush oc
-    in
+    let exn = report_tcp' t pos_length req.payload.function_code in
     if req.unit_id <> '\001' && req.unit_id <> '\xff' then
-      exn (Gateway_target_device_failed_to_respond req.unit_id)
+      exn Gateway_target_device_failed_to_respond
     else (
-      Buffer.add_char ob req.function_code;
+      Buffer.add_char ob req.payload.function_code;
       let acc = ref 0 in
       let packed = ref 0 in
       let add_bit x =
@@ -251,7 +262,7 @@ struct
       let write t (I start) =
         List.iteri (fun i x -> M.write t (I (start + i)) x)
       in
-      match req.fn with
+      match req.payload.fn with
       | Read (t, r) ->
         let pos_bytes = Buffer.length ob in Buffer.add_char ob '\000';
         read t r;
@@ -299,7 +310,13 @@ struct
         Bytes.set_int16_be buf pos_length (Buffer.length ob - pos_length - 2);
         let* () = output_bytes oc buf in
         flush oc
-      | Illegal c ->
-        exn (Illegal_function c)
     )
+
+  let report_tcp ({ob; _} as t) (exn : exn_pdu mbap) =
+    Buffer.clear ob;
+    Buffer.add_int16_be ob exn.transaction_id;
+    Buffer.add_int16_be ob 0;
+    let pos_length = Buffer.length ob in Buffer.add_int16_be ob 0;
+    Buffer.add_char ob exn.unit_id;
+    report_tcp' t pos_length exn.payload.function_code exn.payload.code
 end
