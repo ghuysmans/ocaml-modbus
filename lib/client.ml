@@ -7,13 +7,13 @@ module type S = sig
   type 'a t
   val create : in_channel -> out_channel -> ([< `Serial | `TCP] as 'a) -> 'a t
 
-  type 'a r = ('a, Protocol.e * string) result
+  type 'a r = ('a, Protocol.w * string) result
   (** ['a r] is either a response ['a],
       or an error along with the raw response. *)
 
   (* TODO extract more info in the error case? *)
 
-  include Registers.M with type 'a m := 'a r
+  include Protocol.M with type 'a m := 'a r
 
   val read_discrete_inputs : _ t -> range -> bool list r
   val read_coils : _ t -> range -> bool list r

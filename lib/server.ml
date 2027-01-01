@@ -1,17 +1,9 @@
 open Registers
 
 module Machine = struct
-  module type S = sig
-    (** A machine that responds to Modbus requests.
-        Functions (except {id}) can throw {E} to be reported to the client. *)
-    (* FIXME race conditions for multiple reads/writes and mask_write_register *)
-    type 'a m
-    val read : ('r, _) table -> address -> 'r m
-    val write : (_, 'w) table -> address -> 'w -> unit m
-    val id : unit -> Id.t m
-  end
-
-  module Dummy : S with type 'a m := 'a = struct
+  module Dummy : Protocol.M
+  with type ('a, 'b) f := 'b
+  and type 'a m := 'a = struct
     let read : type r w. (r, w) table -> address -> r = fun t _a ->
       match t with
       | Discrete_inputs -> false
@@ -45,7 +37,9 @@ module Machine = struct
     val id : unit -> Id.t
   end
 
-  module Make (F : SIMPLE) : S with type 'a m := 'a = struct
+  module Make (F : SIMPLE) : Protocol.M
+  with type ('a, 'b) f := 'b
+  and type 'a m := 'a = struct
     let read : type r w. (r, w) table -> address -> r = fun t ->
       match t with
       | Discrete_inputs -> F.read_discrete_input
@@ -105,9 +99,10 @@ module type S = sig
   val report_tcp : [`TCP] t -> exn_pdu mbap -> unit m
 end
 
-module Make (IO : IO.S) (M : Machine.S with type 'a m := 'a) : S
-with type ic := IO.ic and type oc := IO.oc
-and type 'a m := 'a IO.m =
+module Make
+  (IO : IO.S)
+  (M : Protocol.M with type ('a, 'b) f := 'b and type 'a m := 'a) :
+  S with type ic := IO.ic and type oc := IO.oc and type 'a m := 'a IO.m =
 struct
   open IO
 

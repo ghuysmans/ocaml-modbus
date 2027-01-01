@@ -44,3 +44,15 @@ type 'a req_pdu = {
   function_code: char;
   fn: 'a fn;
 }
+
+module type M = sig
+  (** A machine that responds to Modbus requests. *)
+  type ('a, 'b) f (** function wrapper around ['b] with a parameter ['a] *)
+
+  type 'a m
+  (* FIXME race conditions for multiple reads/writes and mask_write_register *)
+  val read : ('a, ('r, _) table -> address -> 'r m) f
+  val write : ('a, (_, 'w) table -> address -> 'w -> unit m) f
+
+  val id : ('a, unit -> Id.t m) f
+end
