@@ -335,7 +335,14 @@ struct
           Bytes.set_int16_be buf pos_length (Buffer.length ob - pos_length - 1);
           let* () = output_bytes oc buf in
           flush oc
-      with E code ->
+      with e ->
+        let code =
+          match e with
+          | E code -> code
+          | _ ->
+            Printf.eprintf "Modbus server: %s\n%!" (Printexc.to_string e);
+            Server_device_failure
+        in
         report_tcp t {
           transaction_id = req.transaction_id;
           unit_id = req.unit_id;
