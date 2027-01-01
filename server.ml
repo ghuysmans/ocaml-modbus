@@ -120,10 +120,27 @@ struct
         let lo = Char.code (char ()) in
         hi lsl 8 lor lo
       in
+      let bit () =
+        match word () with
+        | 0 -> false
+        | 0xff00 -> true
+        | _ -> invalid_arg "TODO exception"
+      in
+      let bits n =
+        let rec f (acc, rem) n rl =
+          match rem, n with
+          | _, 0 -> List.rev rl
+          | 0, _ -> f (Char.code (char ()), 8) n rl
+          | _, _ -> f (acc lsr 1, rem - 1) (n - 1) ((acc land 1 = 1) :: rl)
+        in
+        if n > 0 then f (Char.code (char ()), 8) n []
+        else invalid_arg "TODO exception 3"
+      in
       let range () =
         let start = I (word ()) in
         let count = word () in
-        {start; count}
+        if count > 0 then {start; count}
+        else invalid_arg "TODO exception 3"
       in
       let function_code = char () in
       let ok_if_eot fn =
@@ -133,9 +150,40 @@ struct
           return (Error (Extra_data, Bytes.sub_string ib 0 (length + 6)))
       in
       match function_code with
+      | '\001' ->
+        let r = range () in
+        ok_if_eot (Protocol.Read (Coils, r))
+      | '\002' ->
+        let r = range () in
+        ok_if_eot (Protocol.Read (Discrete_inputs, r))
       | '\003' ->
         let r = range () in
         ok_if_eot (Protocol.Read (Holding_registers, r))
+      | '\004' ->
+        let r = range () in
+        ok_if_eot (Protocol.Read (Input_registers, r))
+      | '\005' ->
+        let addr = I (word ()) in
+        let x = bit () in
+        ok_if_eot (Protocol.Write (Coils, addr, [x], ~many:false))
+      | '\006' ->
+        let addr = I (word ()) in
+        let x = word () in
+        ok_if_eot (Protocol.Write (Holding_registers, addr, [x], ~many:false))
+      | '\015' ->
+        let r = range () in
+        let bytes = Char.code (char ()) in
+        ignore bytes; (* TODO check, exception 3 otherwise *)
+        let l = bits r.count in
+        ok_if_eot (Protocol.Write (Coils, r.start, l, ~many:true))
+      | '\016' ->
+        let r = range () in
+        let bytes = Char.code (char ()) in
+        if bytes = 2 * r.count then
+          let l = Seq.init r.count (fun _ -> word ()) |> List.of_seq in
+          ok_if_eot (Protocol.Write (Holding_registers, r.start, l, ~many:true))
+        else
+          invalid_arg "TODO exception 3"
       | fc ->
         (* don't check the length, otherwise we'll trigger Extra_data
            and the client won't receive the Illegal_function exception. *)
